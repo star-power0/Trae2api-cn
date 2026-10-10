@@ -1,14 +1,15 @@
 @echo off
 REM start-trae2api.cmd - launch TRAE CN relay (8092) + OAuth helper (8765),
 REM wait for health, then open the admin console. Console-visible twin of
-REM launch.vbs (which runs the same core script hidden).
+REM launch.vbs (which runs the same core script tools\oneclick.py via pythonw,
+REM fully hidden).
 setlocal
 title TRAE2API - Starting
 echo ============================================================
 echo   TRAE2API - Start
 echo ============================================================
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "A:\workspace\trae2api-cn\start-trae2api-core.ps1"
+"A:\workspace\trae2api-cn\.venv\Scripts\python.exe" "A:\workspace\trae2api-cn\tools\oneclick.py"
 echo.
 echo   API:      http://127.0.0.1:8092/v1
 echo   Console:  http://127.0.0.1:8092/web/login
