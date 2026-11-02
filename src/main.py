@@ -916,8 +916,10 @@ async def _deferred_dispatch_stream(
     except Exception as exc:
         stream_status = "error"
         logger.warning("deferred stream dispatch failed: %s", exc)
+        # httpx transport errors wrap anyio exceptions whose str() is empty;
+        # the exception class name is then the only useful detail to forward.
         yield "data: " + json.dumps(
-            {"error": {"message": str(exc), "type": "api_error"}},
+            {"error": {"message": str(exc) or type(exc).__name__, "type": "api_error"}},
             ensure_ascii=False,
         ) + "\n\n"
         yield "data: [DONE]\n\n"
@@ -2891,6 +2893,23 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                             )
                     if accumulator.has_calls:
                         final_reason = "tool_calls"
+                    if not (chunk_count or tool_chunk_count or reasoning_chars or usage):
+                        # Never disguise an empty upstream turn as success: the
+                        # client would build history on it and replay the turn.
+                        yield openai_chunk(
+                            prefix_id,
+                            model,
+                            {},
+                            finish_reason=final_reason,
+                            error={
+                                "message": "trae upstream returned an empty response",
+                                "type": "api_error",
+                            },
+                        )
+                        yield "data: [DONE]\n\n"
+                        stream_status = "empty"
+                        await release()
+                        return
                     _flag_solo_truncation(
                         request_id,
                         model,

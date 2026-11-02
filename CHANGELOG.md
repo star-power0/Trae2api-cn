@@ -1,5 +1,39 @@
 # CHANGELOG — trae2api-cn
 
+## v31 (2026-11-03)：空消息错误根因定案 + 风控对齐上游 3.4.4 情报
+
+### 根因定案：`{"message":"","type":"api_error"}`
+
+DSH 会话「图标显示时闪烁一下」中出现的「本轮运行失败」，根因是**上游网关传输层失败 +
+httpx 异常消息为空**，不是路由或模型映射问题：
+
+- relay 日志 91 次 solo 流错误中，56 次异常消息为空（38 次 ≈30s 连接超时、18 次秒级
+  失败为连接重置类），失败请求均未收到 `llm_utils_chat` 响应头。
+- httpx 0.28.1 的 anyio 后端把 `TimeoutError / BrokenResourceError / EndOfStream`
+  （str 均为空串）包装成 `ConnectTimeout / ConnectError`，httpcore `map_exceptions`
+  的 `raise to_exc(exc) from exc` 使包装后消息仍为空；deferred stream dispatch 把
+  `str(exc)` 原样塞进 `{"error":{"message":...,"type":"api_error"}}`，客户端只看到空串。
+
+### 修复与风控吸收（对照上游 v1.0.9 / v1.0.10 发布说明，取思想不合代码）
+
+- **空消息兜底**：deferred dispatch 错误帧在 `str(exc)` 为空时改发异常类名
+  （如 `ConnectTimeout`），客户端至少能看清失败类型。
+- **空回不伪装成功**（上游 v1.0.9 招牌修复）：solo 流结束时无正文、无工具、无思考、
+  无用量，返回明确 `api_error`（`trae upstream returned an empty response`）而非静默
+  成功结束，避免客户端把空气写进历史后重放整轮请求。
+- **业务码 3004**（上游在 Trae CN 3.4.4 实测观察到的账号限流码）：归入 soft 冷却
+  （60s），不再落入 error 档（10m）误伤。
+- **并发默认 5→2**：上游 3.4.4 免费权益 `solo_agent_parallel_limit=2`，超并发正是
+  风控信号；`TRAE_SOLO_MAX_PARALLEL` 仍可按付费权益调高。
+
+### 验证
+
+- 全量 pytest：348 passed + 119 subtests；唯一失败
+  `test_web_headers_preserve_bound_empty_provider_metadata`（x-user-region 大小写断言）
+  在本次改动前的 HEAD 上同样失败，属既有问题。
+- 上游 v1.0.3→v1.0.10 为历史重建后的架构重写（删 solo、换 remote client），与本地
+  无共同祖先，不合并不 cherry-pick，仅吸取风控思想。
+
 ## v30 (2026-10-10)：截断根因定案（模型侧，非通道侧）+ 无效补丁回退 + 全模型实测
 
 ### 结论先行

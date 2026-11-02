@@ -48,6 +48,7 @@ OS_VERSION = "Windows 11 Pro"
 USER_AGENT = "Trae/" + IDE_VERSION
 
 # Upstream business codes worth naming explicitly.
+CODE_ACCOUNT_LIMIT = 3004  # observed on Trae CN 3.4.4: per-account throttling
 CODE_AUTH = 1001
 CODE_PLAN_LIMIT = 1005
 CODE_BAD_PARAM = 4001
@@ -489,9 +490,10 @@ _cooldown_lock = asyncio.Lock()
 
 
 # ── per-account concurrency cap ──
-# The upstream tolerates a handful of parallel sessions per account.  A small
-# cap keeps bursts from looking like automation while leaving room for a
-# client that streams a few tool turns at once.  Release is idempotent and
+# Trae CN 3.4.4 grants solo_agent_parallel_limit=2 to accounts without an
+# explicit paid entitlement; exceeding it is a risk-control signal, so 2 is
+# the conservative default.  Raise TRAE_SOLO_MAX_PARALLEL only for accounts
+# whose entitlement allows more.  Release is idempotent and
 # every call path releases through try/finally - the earlier leak (a
 # semaphore slot released only by the stream generator) blocked the account
 # whenever a request aborted before the generator started.
@@ -504,7 +506,7 @@ async def account_gate(account_id: str) -> asyncio.Semaphore:
     async with _gates_lock:
         gate = _account_gates.get(key)
         if gate is None:
-            limit = int(os.environ.get("TRAE_SOLO_MAX_PARALLEL", "5") or "5")
+            limit = int(os.environ.get("TRAE_SOLO_MAX_PARALLEL", "2") or "2")
             gate = asyncio.Semaphore(max(1, min(limit, 10)))
             _account_gates[key] = gate
         return gate
@@ -545,7 +547,7 @@ async def clear_cooldown(account_id: str) -> None:
 def cooldown_kind_for(code: int) -> str:
     if code == CODE_PLAN_LIMIT:
         return "plan"
-    if code == CODE_RATE_LIMIT:
+    if code in (CODE_RATE_LIMIT, CODE_ACCOUNT_LIMIT):
         return "soft"
     return "error"
 
