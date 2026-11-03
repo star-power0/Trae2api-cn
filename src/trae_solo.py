@@ -29,6 +29,8 @@ import json
 import logging
 import os
 import re
+import socket
+import threading
 import time
 from typing import Any, AsyncIterator, Mapping, Optional
 
@@ -54,6 +56,77 @@ CODE_PLAN_LIMIT = 1005
 CODE_BAD_PARAM = 4001
 CODE_QUOTA = 4008
 CODE_RATE_LIMIT = 4011
+
+
+# ──────────────────────────── DNS resilience ────────────────────────────
+# The gateway is served by a GSLB CDN: each DNS answer is a rotating subset
+# of nodes and some nodes are unreachable from this network.  The Windows
+# resolver hands back a single cached address, so one dead node costs a full
+# connect timeout per request.  Resolve every A record through DoH and let
+# anyio's happy-eyeballs race them instead.  DoH bypasses the OS cache, so a
+# failed connect can re-resolve a fresh node set and retry without billing.
+_DNS_HOSTS = {"trae-api-cn.mchost.guru"}
+_DNS_TTL = 300.0
+_DOH_ENDPOINTS = (
+    "https://doh.pub/dns-query",
+    "https://dns.alidns.com/resolve",
+)
+_gateway_ips: list[str] = []
+_gateway_ips_at = 0.0
+_gateway_lock = threading.Lock()
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _refresh_gateway_ips(force: bool = False) -> None:
+    """Refresh the cached A records for the CDN hosts via DoH (best effort)."""
+    global _gateway_ips, _gateway_ips_at
+    now = time.monotonic()
+    with _gateway_lock:
+        if not force and _gateway_ips and now - _gateway_ips_at < _DNS_TTL:
+            return
+    ips: list[str] = []
+    with httpx.Client(timeout=5.0) as client:
+        for url in _DOH_ENDPOINTS:
+            try:
+                payload = client.get(
+                    url,
+                    params={"name": "trae-api-cn.mchost.guru", "type": "A"},
+                    headers={"accept": "application/dns-json"},
+                ).json()
+            except Exception:  # noqa: BLE001 - fall through to the next endpoint
+                continue
+            if not isinstance(payload, dict) or payload.get("Status") != 0:
+                continue
+            ips = [
+                item.get("data")
+                for item in payload.get("Answer") or []
+                if isinstance(item, dict)
+                and item.get("type") == 1
+                and isinstance(item.get("data"), str)
+            ]
+            if ips:
+                break
+    if ips:
+        with _gateway_lock:
+            _gateway_ips = ips
+            _gateway_ips_at = now
+
+
+def _gateway_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    """Return every CDN address so anyio can race them; fall back to the OS."""
+    if str(host).lower().rstrip(".") in _DNS_HOSTS:
+        _refresh_gateway_ips()
+        with _gateway_lock:
+            ips = list(_gateway_ips)
+        if ips:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, proto or socket.IPPROTO_TCP, "", (ip, port))
+                for ip in ips
+            ]
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+
+socket.getaddrinfo = _gateway_getaddrinfo
 
 
 class SoloUpstreamError(RuntimeError):
@@ -247,39 +320,50 @@ async def stream_events(
 ) -> AsyncIterator[tuple[str, dict]]:
     """Yield normalized ``(event, data)`` pairs from the upstream SSE stream."""
     url = solo_base_url() + CHAT_PATH
-    async with client.stream(
-        "POST",
-        url,
-        headers=solo_headers(token, user_id, stream=True),
-        json=dict(body),
-        timeout=httpx.Timeout(300.0, connect=30.0),
-    ) as response:
-        if response.status_code != 200:
-            raw = (await response.aread()).decode("utf-8", "replace")[:500]
-            code = 0
-            try:
-                code = int(_data_json(raw).get("code") or 0)
-            except (TypeError, ValueError):
-                pass
-            raise SoloUpstreamError(
-                f"SOLO chat HTTP {response.status_code}: {raw}",
-                code=code,
-                retryable=response.status_code in (429, 500, 502, 503),
-            )
-        event = ""
-        data_lines: list[str] = []
-        async for line in response.aiter_lines():
-            if line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[5:].strip())
-            elif line == "":
+    for attempt in (1, 2):
+        try:
+            async with client.stream(
+                "POST",
+                url,
+                headers=solo_headers(token, user_id, stream=True),
+                json=dict(body),
+                timeout=httpx.Timeout(300.0, connect=30.0),
+            ) as response:
+                if response.status_code != 200:
+                    raw = (await response.aread()).decode("utf-8", "replace")[:500]
+                    code = 0
+                    try:
+                        code = int(_data_json(raw).get("code") or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    raise SoloUpstreamError(
+                        f"SOLO chat HTTP {response.status_code}: {raw}",
+                        code=code,
+                        retryable=response.status_code in (429, 500, 502, 503),
+                    )
+                event = ""
+                data_lines: list[str] = []
+                async for line in response.aiter_lines():
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
+                    elif line == "":
+                        if event or data_lines:
+                            yield event, _data_json("".join(data_lines))
+                        event = ""
+                        data_lines = []
                 if event or data_lines:
                     yield event, _data_json("".join(data_lines))
-                event = ""
-                data_lines = []
-        if event or data_lines:
-            yield event, _data_json("".join(data_lines))
+            return
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Only reachable before the request body reached a live node, so a
+            # retry cannot duplicate a billed generation.  Refresh the address
+            # list so the retry lands on a different CDN node.
+            if attempt == 2:
+                raise
+            logger.warning("solo connect retry after %s", type(exc).__name__)
+            await asyncio.to_thread(_refresh_gateway_ips, True)
 
 
 async def fetch_model_catalog(

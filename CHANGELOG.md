@@ -1,5 +1,35 @@
 # CHANGELOG — trae2api-cn
 
+## v32 (2026-11-03)：trae 链路间歇性失败根因——GSLB 死节点 + 单地址缓存
+
+### 根因定案
+
+下午同一会话再次失败。日志显示失败集中在 `solo chat start` 后 5-30 秒：
+
+- 38 次 ≈30s 的失败 = `connect=30s` 超时（探活实测：`trae-api-cn.mchost.guru`
+  的 DNS 由 GSLB 轮换返回节点，单次答案里可能混入本网络不可达的节点；
+  Windows 解析器只返回**一个**缓存地址，命中死节点就是整次 30s 超时）。
+- 18 次秒级失败 = 多地址全部拒绝（anyio `All connection attempts failed`）。
+- 同期大量请求正常，说明是**节点级**而非网关级故障。
+
+实测证据（2026-11-03 20:xx）：系统解析返回 `113.59.40.147`，TCP 直连 4s 超时；
+DoH 同时拿到 14 个节点，全部 30ms 内可连。`nslookup` 每次返回的节点集合都不同。
+
+### 修复（零新依赖）
+
+- `trae_solo` 增加 DoH 解析（doh.pub → alidns 回退），缓存全部 A 记录 300s，
+  并把 `socket.getaddrinfo` 对 `trae-api-cn.mchost.guru` 的调用改为返回全部节点；
+  anyio 的 happy-eyeballs 会自动竞速，死的节点不再拖住请求。
+- `stream_events` 在**连接阶段**（请求体尚未送达任何节点，不可能重复计费）遇到
+  `ConnectError/ConnectTimeout` 时刷新 DNS 并重试一次。
+- 只对网关域名生效，其他域名仍走系统解析。
+
+### 验证
+
+- 全量 pytest：377 passed + 119 subtests；唯一失败
+  `test_web_headers_preserve_bound_empty_provider_metadata` 为既有问题。
+- 实测 `getaddrinfo` 返回 14 个节点、全部可连。
+
 ## v31 (2026-11-03)：空消息错误根因定案 + 风控对齐上游 3.4.4 情报
 
 ### 根因定案：`{"message":"","type":"api_error"}`
