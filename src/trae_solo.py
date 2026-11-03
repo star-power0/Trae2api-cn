@@ -574,10 +574,10 @@ _cooldown_lock = asyncio.Lock()
 
 
 # ── per-account concurrency cap ──
-# Trae CN 3.4.4 grants solo_agent_parallel_limit=2 to accounts without an
-# explicit paid entitlement; exceeding it is a risk-control signal, so 2 is
-# the conservative default.  Raise TRAE_SOLO_MAX_PARALLEL only for accounts
-# whose entitlement allows more.  Release is idempotent and
+# Default 5 matches what paid accounts tolerate in practice.  Free accounts
+# are entitled to solo_agent_parallel_limit=2 and should lower this; excess
+# concurrency surfaces as 1005 / 3004 / 4011 business codes and cools the
+# account down.  Release is idempotent and
 # every call path releases through try/finally - the earlier leak (a
 # semaphore slot released only by the stream generator) blocked the account
 # whenever a request aborted before the generator started.
@@ -590,7 +590,7 @@ async def account_gate(account_id: str) -> asyncio.Semaphore:
     async with _gates_lock:
         gate = _account_gates.get(key)
         if gate is None:
-            limit = int(os.environ.get("TRAE_SOLO_MAX_PARALLEL", "2") or "2")
+            limit = int(os.environ.get("TRAE_SOLO_MAX_PARALLEL", "5") or "5")
             gate = asyncio.Semaphore(max(1, min(limit, 10)))
             _account_gates[key] = gate
         return gate

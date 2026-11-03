@@ -15,7 +15,7 @@
 | 上游模式 | `UPSTREAM_MODE=solo`（唯一路由）：`llm_utils_chat` + `function=solo_work_lite`，`X-Ide-Version: 0.1.52` 解锁现役模型 |
 | 模型 | 25 个（glm-5.x、DeepSeek-V4 系列、Doubao-Seed-2.x、kimi-k3、qwen3.8-max、minimax-m3、step-5-preview、mimo-v2.6…），控制台勾选管理 |
 | 积分 | 全部为通用积分（Work 专属已升级合并，TraeCode/TraeWork 通吃），SOLO 通道消耗通用积分；实测费率 ≈ 0.09 分/千token（豆包） |
-| 并发 | 每账号信号量上限 2（`TRAE_SOLO_MAX_PARALLEL` 可调）+ 冷却状态机（429/3004→60s、1005→12h、其他错误→10m，成功即解冻） |
+| 并发 | 每账号信号量上限 5（`TRAE_SOLO_MAX_PARALLEL` 可调）+ 冷却状态机（429/3004→60s、1005→12h、其他错误→10m，成功即解冻） |
 
 ### 模型可用性实测（2026-10-10，25 个全测）
 
@@ -99,7 +99,7 @@ start-trae2api.cmd
 | `TRAE_IDE_VERSION` | `0.1.52` | 客户端版本头，解锁现役模型；旧版本号报 4001 `param is invalid` |
 | `TRAE_MODEL_ALLOWLIST` | 空 | 逗号分隔的模型白名单；留空 = 放行全部。控制台「模型白名单」页读写 `data/model-allowlist.json`，**不勾任何项 = 放行全部** |
 | `TRAE_FETCH_MODEL_LIST` | `true` | 从上游拉真实模型目录（`get_detail_param`），关闭则用内置表 |
-| `TRAE_SOLO_MAX_PARALLEL` | `2` | 每账号并发上限；超限排队。对齐上游 3.4.4 免费权益 `solo_agent_parallel_limit=2`，付费账号可调高 |
+| `TRAE_SOLO_MAX_PARALLEL` | `5` | 每账号并发上限；超限排队。免费账号权益为 `solo_agent_parallel_limit=2`，可调低 |
 | `TRAE_MAX_COMPLETION_TOKENS` | `64000` | 单次输出 token 上限；Agent 模型最高 64K |
 | `TRAE_VERBOSE_REASONING` | 空 | 设为 `1` 输出完整思考链；默认只保留压缩后的关键结论 |
 | `SSE_HEARTBEAT_SECONDS` | `1` | 上游空窗时的 SSE 心跳间隔；`0` 为关闭 |
@@ -167,7 +167,7 @@ start-trae2api.cmd
 - **敏感数据**：`.env` 与 `data/`（`accounts.json`、`usage_records.json`）包含 JWT、刷新令牌和账号信息，已在 `.gitignore` 中排除，切勿提交或分享。
 - **端点选择**：本版只有 `solo` 一条通道。`solo` 与上游 README 所称的 `ide` 通道**是同一个东西**（同一端点路径、同一 `function` 值），不存在「换到 IDE Agent 更好」这个选项。
 - **工具执行在调用端**：relay 只转发工具调用和结果。模型声称"已下载 / 已写入"但本地没有文件，说明客户端没有真正执行工具。
-- **并发**：每账号默认 2 个并行会话，槽位全满时排队。并发过高会触发上游限流（1005 / 3004 / 429），账号进入冷却。空回（无正文/工具/思考/用量）返回明确 `api_error`，不伪装成成功。
+- **并发**：每账号默认 5 个并行会话，槽位全满时排队。并发过高会触发上游限流（1005 / 3004 / 429），账号进入冷却。空回（无正文/工具/思考/用量）返回明确 `api_error`，不伪装成成功。
 - **签到 9074**：9074 是上游风控码。relay 会自动轮换签到设备 ID 并指数退避重试；若长期失败，可在 `TRAE_CHECKIN_DEVICE_IDS_JSON` 中填入真实客户端的设备 ID。
 - **网关节点**：`trae-api-cn.mchost.guru` 是多节点 GSLB，各节点可用性不一。relay 通过 DoH 取全部 A 记录并多地址竞速连接，连接期失败自动换节点重试一次；不再依赖 Windows 解析器的单一缓存地址。
 - **合规**：使用本项目需自行承担账号风险，请遵守 Trae 服务条款。
