@@ -132,10 +132,20 @@ socket.getaddrinfo = _gateway_getaddrinfo
 class SoloUpstreamError(RuntimeError):
     """Upstream business or transport failure with a stable classification."""
 
-    def __init__(self, message: str, *, code: int = 0, retryable: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int = 0,
+        retryable: bool = False,
+        http_status: int = 0,
+    ):
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        # HTTP status of the upstream response, when the failure came from one.
+        # In-stream business errors have no HTTP response and keep 0.
+        self.http_status = http_status
 
     @property
     def kind(self) -> str:
@@ -315,11 +325,31 @@ def _data_json(payload: str) -> dict:
     return parsed if isinstance(parsed, dict) else {"_raw": payload}
 
 
+def brief_error(raw: str, limit: int = 160) -> str:
+    """Collapse an HTML/text upstream error body to one readable line.
+
+    CDN edges answer 5xx with a full nginx HTML page.  Keeping it verbatim in
+    the cooldown reason and the client error makes every subsequent request
+    echo the same page; one line is enough to identify the failure.
+    """
+    text = re.sub(r"<[^>]+>", " ", str(raw or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit] or "empty response"
+
+
 async def stream_events(
-    client: httpx.AsyncClient, token: str, user_id: str, body: Mapping[str, Any]
+    client: httpx.AsyncClient,
+    token: str,
+    user_id: str,
+    body: Mapping[str, Any],
+    account_id: str = "",
 ) -> AsyncIterator[tuple[str, dict]]:
     """Yield normalized ``(event, data)`` pairs from the upstream SSE stream."""
     url = solo_base_url() + CHAT_PATH
+    # Transport failures (ConnectError/ConnectTimeout) happen before the request
+    # body reached a live node.  A 5xx HTTP response can also arrive before any
+    # SSE frame, i.e. before generation started; retrying those once cannot
+    # duplicate a billed turn.  Both cases refresh the CDN address list first.
     for attempt in (1, 2):
         try:
             async with client.stream(
@@ -336,10 +366,37 @@ async def stream_events(
                         code = int(_data_json(raw).get("code") or 0)
                     except (TypeError, ValueError):
                         pass
+                    status = response.status_code
+                    # An expired Cloud-IDE-JWT arrives as 401/1001 before any
+                    # frame; renew once and replay the turn instead of cooling
+                    # the account down for ten minutes.
+                    if status in (401, 403) and attempt == 1 and account_id:
+                        from . import auth as _auth
+
+                        if await _auth.refresh_account(account_id):
+                            record = _auth.get_account_record(account_id) or {}
+                            token = str(record.get("token") or token)
+                            logger.warning(
+                                "solo auth %d for %s; token refreshed, retrying once",
+                                status,
+                                account_id,
+                            )
+                            continue
+                    # 5xx without a business code is a CDN/gateway hiccup.  It
+                    # is transient by nature: retry once on a fresh node, and
+                    # never cool the account down if the retry also fails.
+                    pre_stream_5xx = 500 <= status < 600 and not code
+                    if pre_stream_5xx and attempt == 1:
+                        logger.warning(
+                            "solo HTTP %d before any stream frame; retrying once", status
+                        )
+                        await asyncio.to_thread(_refresh_gateway_ips, True)
+                        continue
                     raise SoloUpstreamError(
-                        f"SOLO chat HTTP {response.status_code}: {raw}",
+                        f"SOLO chat HTTP {status}: {brief_error(raw)}",
                         code=code,
-                        retryable=response.status_code in (429, 500, 502, 503),
+                        retryable=pre_stream_5xx or status in (429, 500, 502, 503),
+                        http_status=status,
                     )
                 event = ""
                 data_lines: list[str] = []
@@ -567,9 +624,15 @@ async def get_models(
 _COOLDOWN_SECONDS = {
     "plan": 12 * 3600,   # 1005 plan/entitlement exhausted
     "soft": 60,          # 429 / transient rate limit
-    "error": 10 * 60,    # repeated failures
+    "error": 10 * 60,    # business errors with no better classification
 }
+# A hard cooldown used to reject every request at the door, so no request could
+# ever reach the ``clear_cooldown`` call that only runs after a successful turn.
+# One probe per interval is allowed through; a successful probe unfreezes the
+# account immediately.
+_COOLDOWN_PROBE_INTERVAL = 20.0
 _account_cooldown: dict[str, tuple[float, str]] = {}
+_account_probe_at: dict[str, float] = {}
 _cooldown_lock = asyncio.Lock()
 
 
@@ -597,7 +660,13 @@ async def account_gate(account_id: str) -> asyncio.Semaphore:
 
 
 async def account_cooling(account_id: str) -> tuple[bool, float, str]:
-    """Return (cooling, seconds_left, reason) for one account."""
+    """Return (cooling, seconds_left, reason); a throttled probe passes through.
+
+    A pure hard gate deadlocks a single-account deployment: requests rejected at
+    the door can never produce the success that clears the cooldown.  Allowing
+    one probe every ``_COOLDOWN_PROBE_INTERVAL`` seconds keeps the account
+    recoverable without hammering the upstream.
+    """
     key = str(account_id or "default")
     async with _cooldown_lock:
         entry = _account_cooldown.get(key)
@@ -607,6 +676,14 @@ async def account_cooling(account_id: str) -> tuple[bool, float, str]:
         left = until - time.monotonic()
         if left <= 0:
             _account_cooldown.pop(key, None)
+            _account_probe_at.pop(key, None)
+            return False, 0.0, ""
+        now = time.monotonic()
+        if now - _account_probe_at.get(key, 0.0) >= _COOLDOWN_PROBE_INTERVAL:
+            _account_probe_at[key] = now
+            logger.info(
+                "account %s cooldown probe allowed, %.0fs left (%s)", key, left, reason
+            )
             return False, 0.0, ""
         return True, left, reason
 
@@ -625,13 +702,43 @@ async def cool_account(account_id: str, kind: str, detail: str = "") -> None:
 async def clear_cooldown(account_id: str) -> None:
     """Clear an account's cooldown after a successful turn."""
     async with _cooldown_lock:
-        _account_cooldown.pop(str(account_id or "default"), None)
+        key = str(account_id or "default")
+        _account_cooldown.pop(key, None)
+        _account_probe_at.pop(key, None)
 
 
-def cooldown_kind_for(code: int) -> str:
-    if code == CODE_PLAN_LIMIT:
+def cooldown_status(account_id: str) -> dict[str, Any]:
+    """Snapshot one account's cooldown state for the admin console."""
+    key = str(account_id or "default")
+    entry = _account_cooldown.get(key)
+    if entry is None:
+        return {"account_id": key, "cooling": False, "seconds_left": 0, "reason": ""}
+    left = max(0, entry[0] - time.monotonic())
+    if left <= 0:
+        return {"account_id": key, "cooling": False, "seconds_left": 0, "reason": ""}
+    return {
+        "account_id": key,
+        "cooling": True,
+        "seconds_left": int(left),
+        "reason": entry[1],
+    }
+
+
+def cooldown_kind_for(exc: "SoloUpstreamError") -> Optional[str]:
+    """Classify a failure; None means 'do not cool the account down'.
+
+    Transient transport/gateway failures (5xx with no business code, or a
+    pre-stream failure flagged retryable) are not account-risk signals: cooling
+    a single-account deployment for 10 minutes turns one edge hiccup into a
+    full outage, and every client retry just echoes the original error.
+    """
+    if 500 <= exc.http_status < 600 and not exc.code:
+        return None
+    if exc.retryable and not exc.code:
+        return None
+    if exc.code == CODE_PLAN_LIMIT:
         return "plan"
-    if code in (CODE_RATE_LIMIT, CODE_ACCOUNT_LIMIT):
+    if exc.code in (CODE_RATE_LIMIT, CODE_ACCOUNT_LIMIT):
         return "soft"
     return "error"
 

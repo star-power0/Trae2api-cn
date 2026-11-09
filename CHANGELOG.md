@@ -1,5 +1,66 @@
 # CHANGELOG — trae2api-cn
 
+## v34 (2026-11-09)：504 被误判为账号风险 → 唯一账号锁死 10 分钟
+
+### 根因定案
+
+DSH 报「本轮运行失败 … cooling down 575s (SOLO chat HTTP 504 …)」，5/5 重试 9s 全灭。
+`data/relay-stderr.log` 里 **只有 1 次真实上游 504**（第 20230 行），其余 599/596/593/587/575s
+全是本地冷却门的拒绝——上游根本没被访问。
+
+链路：
+
+1. 一次 `llm_utils_chat`（587KB、386 工具、glm-5.3-flash）收到 CDN 边缘的
+   `504 Gateway Time-out`（nginx HTML，无业务 code）；
+2. `stream_events` 的重试只捕获 `ConnectError/ConnectTimeout`，HTTP 504 直接抛出；
+3. `SoloUpstreamError(code=0)` → `cooldown_kind_for(0)` → `error` → **冷却 600s**；
+4. 冷却 reason 存了整段 504 HTML，`account_cooling()` 在入口抛错，dispatch 包成
+   `All upstream paths failed: solo: account … cooling down …` 回显给客户端。
+
+### 为什么之前几轮修复没挡住
+
+| 版本 | 修的层 | 为何不覆盖本次 |
+|---|---|---|
+| v31 | 空异常消息、空回不伪装成功 | 504 有完整 HTML 响应体，不是空消息 |
+| v32 | DoH 多节点、连接期换节点 | 504 发生在连接成功之后 |
+| v33 | 并发默认值 5 | 与 HTTP 状态码处理无关 |
+
+共同缺口：**冷却状态机没有「瞬态 5xx」这一分类**，未分类失败一律按 `error` 封号 10 分钟。
+
+### 修复
+
+- **瞬态 5xx 不进冷却**：`SoloUpstreamError` 新增 `http_status`；`cooldown_kind_for` 改收异常对象，
+  5xx 且无业务 code（或 `retryable` 且无 code）返回 `None`，不冷却账号。
+  业务码分类（1005→12h、4011/3004→60s、其他→10m）不变。
+- **预流 5xx 换节点重试一次**：`stream_events` 在**任何 SSE 帧到达之前**收到 5xx 时，
+  刷新 DoH 节点列表后重试一次（生成尚未开始，不会重复计费）；仍失败才上报。
+- **修复冷却死锁**：`clear_cooldown` 只在成功轮次调用，而硬门让请求到不了上游——单账号部署
+  永远等不到解冻。现改为冷却期每 20s 放行**一个探针**，探针成功立即解冻。
+- **错误摘要**：`brief_error()` 把 HTML/长响应压成单行（≤160 字符），不再让整段 nginx 页面
+  在日志和客户端报错里反复回显。
+- **运维接口**：`GET /api/cooldown` 查各账号冷却状态；`POST /api/cooldown`
+  （`{"account_id": "..."}` 或空 body = 全部）手动解冻。
+
+### 顺带修复：401/1001 误判（同一条链上的第二处误分类）
+
+排查时实测到：solo 通道**从不检查 token 过期**（`maybe_refresh` 只在 `raw_client` /
+`trae_client` 里被调用），过期 JWT 以 `HTTP 401 code 1001` 返回后被当 `error` **冷却 600s**，
+而它能靠 refresh_token 自愈。现改为：`stream_events` 收到 401/403 时先
+`auth.refresh_account()` 续期并**重试一次**（此时尚未产生任何输出，不会重复计费）；
+续期失败才按原档冷却。实测本机 token 已于 11-04 过期，续期后有效期至 11-18。
+
+### 验证
+
+- 新增 `tests/test_solo_cooldown.py`：13 项全通过——504 不冷却、1005/4011/1001 仍按原档冷却、
+  HTML 摘要单行化、预流 504 重试一次、两次 504 抛瞬态错误且 `cooldown_kind_for` 返回 `None`、
+  401 续期后重试一次、续期失败仍上报、探针放行与节流、手动解冻。
+- 全量 pytest：**390 passed + 119 subtests**；唯一失败
+  `test_web_headers_preserve_bound_empty_provider_metadata`（`'cn' != 'CN'`）在 v31/v32
+  记录中已是既有问题，与本次改动无关。
+- `py_compile` 三个改动文件通过。
+- 线上实测（8092，重启后）：非流式 `mimo-v2.6-flash` → 200「通了」；流式 + 单工具 →
+  正确吐出 `tool_calls` delta；`GET/POST /api/cooldown` 均正常。
+
 ## v33 (2026-11-03)：并发默认回到 5
 
 - 风控无需预先压低并发：默认值从 2 恢复为 5（`TRAE_SOLO_MAX_PARALLEL` 仍可调）。

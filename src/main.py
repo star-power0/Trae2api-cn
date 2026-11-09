@@ -345,6 +345,7 @@ PUBLIC_PATHS = {
     "/api/model-test",
     "/api/stop",
     "/api/restart",
+    "/api/cooldown",
 }
 PUBLIC_PATH_PREFIXES = ("/api/checkin", "/api/accounts", "/web/assets/")
 WEB_LOGIN_SCRIPT = Path(__file__).resolve().parent.parent / "web_login.py"
@@ -2830,7 +2831,7 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
         gate.release()
 
     try:
-        event_iter = trae_solo.stream_events(client, token, user_id, body)
+        event_iter = trae_solo.stream_events(client, token, user_id, body, account_id)
         if stream:
             async def gen():
                 prefix_id = make_id()
@@ -2936,11 +2937,15 @@ async def run_solo_chat(messages, model, stream: bool, options: Optional[dict] =
                     raise
                 except trae_solo.SoloUpstreamError as exc:
                     stream_status = "upstream_error"
-                    await trae_solo.cool_account(
-                        account_id,
-                        trae_solo.cooldown_kind_for(exc.code),
-                        str(exc)[:200],
-                    )
+                    kind = trae_solo.cooldown_kind_for(exc)
+                    if kind:
+                        await trae_solo.cool_account(account_id, kind, str(exc)[:200])
+                    else:
+                        logger.warning(
+                            "solo transient failure not cooling account id=%s error=%s",
+                            request_id,
+                            str(exc)[:200],
+                        )
                     raise
                 except Exception:
                     stream_status = "error"
@@ -5139,6 +5144,34 @@ async def api_restart(background: BackgroundTasks):
 
     background.add_task(_delayed_exit)
     return JSONResponse({"ok": True, "msg": "restarting (a fresh process will take over)"})
+
+
+@app.get("/api/cooldown")
+async def api_cooldown_status():
+    """Report every account's SOLO cooldown state (read-only)."""
+    ids = [str(aid) for aid, _ in auth.get_accounts_raw()]
+    if not ids:
+        ids = [str(auth.get_active_account_id() or "default")]
+    return JSONResponse({"success": True, "accounts": [trae_solo.cooldown_status(aid) for aid in ids]})
+
+
+@app.post("/api/cooldown")
+async def api_cooldown_clear(req: Request):
+    """Manually unfreeze one or all accounts after an upstream outage."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    target = str((body or {}).get("account_id") or "").strip()
+    if target:
+        ids = [target]
+    else:
+        ids = [str(aid) for aid, _ in auth.get_accounts_raw()]
+        if not ids:
+            ids = [str(auth.get_active_account_id() or "default")]
+    for aid in ids:
+        await trae_solo.clear_cooldown(aid)
+    return JSONResponse({"success": True, "cleared": ids})
 
 
 @app.post("/api/stop")
