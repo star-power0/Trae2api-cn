@@ -1,5 +1,73 @@
 # CHANGELOG — trae2api-cn
 
+## v35 (2026-11-19)：续期不回写 .env → 每次重启注入过期快照
+
+### 现象
+
+控制台账号卡显示「有效期 11-04」（已过期）。
+
+### 根因
+
+`refresh_account()` 续期成功后只写 `data/accounts.json`，**从不回写 `.env`**。
+而 `init_auth()` 在 `TRAE_AUTH_SOURCE=web-login` 下优先读 `.env` 的
+`TRAE_TOKEN` / `TRAE_REFRESH_TOKEN` / `TRAE_TOKEN_EXPIRES`，再由
+`_bootstrap_account_store()` 用它覆盖账号记录。
+
+于是每次重启都重演：注入 11-04 的过期 token → 上游 401 → 触发一次
+`ExchangeToken` 抢救 → `accounts.json` 换成新值，但 `.env` 仍是旧的。
+本轮实测差异：`.env` 停在 `2026-11-04T15:00:44Z`，`accounts.json` 已到
+`2026-12-03T09:12:11Z`，两者 token 与 refresh_token 均不同。
+
+> 注：账号本身并未失效（`is_valid: true`，对话/工具/流式全程 200），
+> 这只是快照陈旧导致的启动期多余 401 往返。
+
+### 修复
+
+- `src/auth.py`：`refresh_account()` 成功分支里，当续期的正是当前活跃账号时
+  追加一次 `_save_env_snapshot()`，让 `.env` 与内存态同步。
+  非活跃账号不写，避免多账号轮询时互相覆盖激活凭证。
+
+### 运维动作（本轮已执行）
+
+1. 备份 `.env` / `data/accounts.json` / `src/auth.py` 到
+   `A:\workspace\.tmp\trae2api-cred-20261119-172549\`
+2. 用 `_save_env_snapshot()` 以 `accounts.json` 的新鲜值重写 `.env`
+   （仅 `TRAE_TOKEN` / `TRAE_REFRESH_TOKEN` / `TRAE_TOKEN_EXPIRES` /
+   `TRAE_CLIENT_ID` 四个键变化，其余配置原样保留）
+3. 重启 8092 + 8765，启动日志直接为 `expires=2026-12-03T09:31:11Z`，
+   **不再出现 401 抢救**
+
+### 附带修复：白名单缺 kimi-k3
+
+DSH `profiles/web/cordis.patch.yml` 的 trae 渠道列了 `kimi-k3`，
+但 `data/model-allowlist.json` 没有 → 调用直接 403 `model not allowed`。
+上游全量目录里确有 `kimi-k3`，已通过 `POST /api/allowlist` 补齐。
+白名单现为 6 个：`glm-5.3-flash`、`glm-5.3-flashx`、`kimi-k3`、
+`mimo-v2.6-flash`、`mimo-v2.6-pro`、`step-5-preview`。
+
+### 验收
+
+| 模型 | 非流式 | 流式 | 工具调用 | 工具续轮 |
+|---|---|---|---|---|
+| mimo-v2.6-flash | 200 | ok | ok | – |
+| mimo-v2.6-pro | 200 | ok | ok | – |
+| glm-5.3-flashx | 200 | ok | ok | – |
+| glm-5.3-flash | 200 | ok | ok | ok |
+| kimi-k3 | 200 | ok | ok（连测 4 次稳定） | – |
+
+- `/v1/status`：`has_token=true`、`token_ok=true`
+- `/api/checkin/accounts`：`is_valid=true`、`expires=2026-12-03T09:31:11`、已签到、积分 3500
+- 根因验证：手动触发一次 `refresh_account()`，`.env` 的
+  `TRAE_TOKEN_EXPIRES` 由 `09:12:11` 自动变为 `09:31:11`；随后重启仍是该值，
+  确认回写链路生效
+
+### 已知（非本次问题）
+
+- 上游 CDN 偶发 `All connection attempts failed`，relay 自带 DoH 重连后自愈，
+  与凭证无关
+- `glm-5.3`（非 flash）调上游会 401 / 1001，属上游对该账号不开放，
+  故白名单未收录
+
 ## v34 (2026-11-09)：504 被误判为账号风险 → 唯一账号锁死 10 分钟
 
 ### 根因定案
@@ -218,7 +286,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 - **路由器 DNS 污染（本机环境，非代码问题）**：`192.168.1.1` 把 `trae-api-cn.mchost.guru`
   解析成 `127.0.0.1`（同后缀的 `api5-normal.mchost.guru` 正常，四个公共 DNS 答案一致），
   导致模型列表刷不出、请求 21s 超时。已在 `hosts` 固定为 `113.59.40.147`，
-  备份 `hosts.bak-zcode-20261010`。
+  备份 `hosts.bak`。
 
 ### 测试
 
@@ -387,15 +455,15 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 > ⚠️ 本结论仅适用于 **remote 文本提示桥**（query 纯文本扁平化通道）。2026-09-27 起默认
 > SOLO 原生工具通道（见 v23），auto 下工具调用正常，此结论不再适用于默认路径。
 
-- **触发**：维护者在 DSH 用 trae provider 真实对话后指出「模型不会听话的输出工具格式」。会话日志取证确认。
-- **取证**（DSH 会话 `975b5631-86ea-4d66-b67a-a1822c71b2d4`，provider=trae）：5 次真实轮次每次都带 tools=151（DSH 不发 tool_choice，即 auto）；relay 日志 5 次桥接全部激活（req-f962e688 / a568bd43 / d16591e72 / 5f7f19f4 / 1e43edd3），结果 **全部 `tool_chunks=0`**——模型直接文字回答，一次都没输出 `<opencode_tool_call>` 协议块。
+- **触发**：在 DSH 用 trae provider 真实对话后指出「模型不会听话的输出工具格式」。会话日志取证确认。
+- **取证**（DSH 会话 `<session-id>`，provider=trae）：5 次真实轮次每次都带 tools=151（DSH 不发 tool_choice，即 auto）；relay 日志 5 次桥接全部激活（req-f962e688 / a568bd43 / d16591e72 / 5f7f19f4 / 1e43edd3），结果 **全部 `tool_chunks=0`**——模型直接文字回答，一次都没输出 `<opencode_tool_call>` 协议块。
 - **对比 v18 通过场景**：`tool_choice=required` + 消息里明确点名工具 → 模型服从。即桥只在**调用方显式强制**时可用；自然对话（auto）下不可用。
 - **根因**：Trae 上游 Agent 模型有自己的系统提示词，权重远大于注入的文本工具协议；无 tool_choice 硬约束时模型按「直接回答」行为走。151 工具 schema 实测注入约 79K 字符 query，也加剧忽略。
 - **结论与定位**：
   - 技术链路本身通（tools → 提示词注入 → 协议块解析 → OpenAI tool_calls），失败在模型遵循环节，非 relay bug；
   - TRAE 渠道（8092）对 DSH 的**实际定位 = 纯文本模型**；本地工具/agent 任务走 zcode (8090) / workbuddy (8091)；
   - 桥保持默认开启无害（纯文本请求不受影响；若调用方自己发 `tool_choice=required` 仍可工作），不做「全量强制 required」——那会导致纯聊天也瞎调工具；
-  - `TRAE_RAW_MAX_TOOL_SCHEMA_CHARS=100000` 已按维护者指示调整（.env），但预算问题不是本次失败的主因。
+  - `TRAE_RAW_MAX_TOOL_SCHEMA_CHARS=100000` 已按需求调整（.env），但预算问题不是本次失败的主因。
 - **不再继续的方向**：向上游探针 Work tier 工具、更复杂的提示词工程对抗 Agent 系统提示词。此为上游产品形态限制。
 
 ## v22 (2026-09-07)：修复控制台 JS 崩溃（f-string 内 JS 字符串换行转义）
@@ -472,12 +540,12 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 - 前端消费记录表新增「首字」「耗时」两列（秒格式如 0.6s / 2.9s，缺失显示 "-"）
 - 实测：glm-5.3 流式一条，首字 606.3ms、耗时 2965.1ms、积分正常记录
 
-## v13 (2026-09-06)：启停脚本体验调整（维护者要求）
+## v13 (2026-09-06)：启停脚本体验调整
 - 启停脚本停留时间 2s → **约 7s**（ping -n 8）：双击后能看清启动/停止输出再自动关窗
 - 授权助手启动加 `--no-open`：**不再自动弹浏览器**（之前每次启动 helper 都会拉起一个 /web/login 标签页）
 
 ## v12 (2026-09-06)：白名单视图重构——默认只看在用模型
-- 按维护者反馈改交互：**默认只显示当前白名单 14 个**（勾选态），不再一次性糊出 62 个全量
+- 按反馈改交互：**默认只显示当前白名单 14 个**（勾选态），不再一次性糊出 62 个全量
 - 添加走「下拉挑选 + 添加」：下拉只列**未加入白名单的**模型（字母序），点「添加」追加进勾选列表；去勾 + 保存 = 移出
 - 保存后重渲染视图；全量目录仍通过 /api/allowlist 的 all 字段按需提供
 - 验证：py 编译 + node --check 通过，renderAllowlist/addAllowlistModel 就位
@@ -491,7 +559,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 - 验证：POST 加 gpt-4o → /v1/models 立即变 15 个 → 还原 14 个；py 编译 + 页面 script node --check 通过
 
 ## v10 (2026-09-06)：白名单收紧至 14 个
-- 维护者点名移除：claude-opus-4-5、claude-haiku-4-5、gpt-4o、gpt-4o-latest（GPT 系暂时清空，需要时可加回或走国际版）
+- 按要求移除：claude-opus-4-5、claude-haiku-4-5、gpt-4o、gpt-4o-latest（GPT 系暂时清空，需要时可加回或走国际版）
 - 白名单最终 14 个：claude-opus-4-6 / 4-7、claude-sonnet-4-6、glm-5.3 / 5.2、deepseek-v4-pro / flash、doubao-seed-2.1-pro / turbo / code、kimi-k3、kimi-k2.7-code、minimax-m3、qwen3.8-max
 
 ## v9 (2026-09-06)：模型白名单机制 + 协议确认
@@ -499,7 +567,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
   - `/v1/models` 只返回名单内模型（62 → 23 → **18**：先按名单过滤，再按小写 id 去重，大小写重复别名只保留规范小写版）
   - `/v1/chat/completions` 等调用入口对名单外模型返回 403 `model not allowed by TRAE_MODEL_ALLOWLIST: <id>`（实测 claude-3.5-sonnet 被拒）
 - 初版白名单 18 个：claude-opus-4-5/4-6/4-7、claude-sonnet-4-6、claude-haiku-4-5、gpt-4o、gpt-4o-latest、glm-5.3/5.2、deepseek-v4-pro/flash、doubao-seed-2.1-pro/turbo/code、kimi-k3、kimi-k2.7-code、minimax-m3、qwen3.8-max
-- 协议确认（维护者问询）：标准 **OpenAI Chat Completions** 格式（`messages[]` + `tools`/`tool_calls`），另有 Codex **Responses API**（/v1/responses）；**不支持** Anthropic messages 格式（那是 ProjectEio/trae2api 国际版项目的形态）
+- 协议确认：标准 **OpenAI Chat Completions** 格式（`messages[]` + `tools`/`tool_calls`），另有 Codex **Responses API**（/v1/responses）；**不支持** Anthropic messages 格式（那是 ProjectEio/trae2api 国际版项目的形态）
 
 ## v8 (2026-09-06)：切换按钮"装死"修复
 - 病根：服务端对当前账号渲染 `disabled` 属性（`switch_disabled = " disabled" if acc.get("is_active")`），维护者点的是个禁用按钮，物理无响应——设计初衷是"当前账号不能切到自己"，但禁用态视觉太隐蔽
@@ -514,9 +582,9 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 
 ## v6 (2026-09-06)：反馈体验完善（JS 复活后的收尾）
 - **helper 常驻**：start-trae2api.cmd 现在同时拉起 relay(8092) 和 OAuth 助手(8765)——之前 stop 脚本双杀后 helper 不随 relay 复活，授权按钮每次都要等 1.2s 检测超时才弹"未检测到助手"。现在按钮即时响应
-- **"多账号轮询"区块折叠**（summary：多账号用户才需要，单账号可无视）——维护者点名要求
+- **"多账号轮询"区块折叠**（summary：多账号用户才需要，单账号可无视）——按要求
 - 忙碌指示文案 "正在查询/签到..." → "正在处理..."（积分查询也走同一指示器，原文案误导）
-- 切换成功的 toast 3s → 6s（3 秒太短，维护者没看到以为没反应）
+- 切换成功的 toast 3s → 6s（3 秒太短，容易看漏，以为没反应）
 - 服务端 /api/accounts/switch 实测 success:true——切换功能本身正常
 
 ## v5 (2026-09-06)：总病根修复——页面 JS 从部署起就是死的
@@ -548,7 +616,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 
 ## v3 (2026-09-06)：前端锁死修复 + 真实模型列表
 
-### 问题定位（维护者反馈：所有按钮没反应、消费记录"暂无"）
+### 问题定位（反馈：所有按钮没反应、消费记录"暂无"）
 - 病根是 v2 补丁：页面加载时自动调用 `checkinRefreshAll()` / `creditsRefreshAll()`，这两个函数带 **setBusy 全局锁**（禁用全部查询/签到按钮），超时 90s——赶上重启后首次上游慢，"开页面即锁死，越刷越锁"
 - 消费记录"暂无"：API 一直有数据（5 条），是页面加载时该请求失败的残留显示
 
@@ -572,7 +640,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 2. **"下载本机授权助手"折叠**：登录卡片里的下载按钮组包进 `<details>`（summary：下载本机授权助手（首次登录/换号才需要）），与"手动填写凭证"折叠样式一致
 
 ### 积分体系真相（/api/checkin/credits/accounts 实测，3.2s）
-- **总积分 4650，已用 4.83，剩 4645.17**（维护者记忆中的 4500 即此总盘子）
+- **总积分 4650，已用 4.83，剩 4645.17**（即 4500 即此总盘子）
 - 通用（IDE）侧 2650 = 老用户福利 2000 + 每月登录赠送 500 + 每日签到 150
 - Work（SOLO）侧 2000（一分未动）
 - 权益包 5 个：老用户福利(2000, source_type=10) / 免费 SOLO 能力包(非积分) / 每月登录(500) / 签到奖励(150)
@@ -592,7 +660,7 @@ remote 家族延迟过高（184-408s）不适合交互，本版继续只用 `sol
 ### 部署
 - 位置：`A:\workspace\trae2api-cn`（venv 在 `.venv\`，Python 3.13，依赖走清华镜像）
 - 端口：`127.0.0.1:8092`（8090 zcode / 8091 workbuddy 之后的第三顺位）
-- API Key：`sk-trae-REDACTED`（写在 `.env` 的 RELAY_API_KEYS）
+- API Key：`sk-trae-<your-key>`（写在 `.env` 的 RELAY_API_KEYS）
 - 认证：`TRAE_AUTH_SOURCE=web-login`，授权回调助手监听 `127.0.0.1:8765`，token 自动续期
 - 上游：`UPSTREAM_MODE=remote`（默认 Agent 执行器，调用端工具请求自动走 Work 会话）
 - 账号：star（uid 604047438004087），签到积分 150 通用 + 50 额外

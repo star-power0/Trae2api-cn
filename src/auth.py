@@ -559,6 +559,10 @@ async def refresh_account(account_id: str) -> bool:
             _accounts[account_id] = current
             if _active_account == account_id:
                 _switch_record(current)
+                # Keep the .env snapshot in step with the refreshed token; a stale
+                # snapshot is re-injected on the next boot and forces a needless
+                # 401 recovery round-trip.
+                _save_env_snapshot()
             _save_accounts()
         logger.info("auth: token refreshed for account %s", account_id)
         return True

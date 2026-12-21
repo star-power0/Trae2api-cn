@@ -1,54 +1,8 @@
-# Trae2api-cn（本地维护版）
+# Trae2api-cn
 
-## 本地部署卡（2026-10-10）
+> 基于 [autumnsentiment/Trae2api-cn](https://github.com/autumnsentiment/Trae2api-cn)（MIT）的深度改版：上游通道、SSE 转换、Responses API、冷却状态机和网页控制台均已重写，详见 [CHANGELOG.md](CHANGELOG.md)。
 
-| 项 | 值 |
-|---|---|
-| 上游来源 | autumnsentiment/Trae2api-cn（Python/FastAPI，本地补丁见 CHANGELOG.md v1-v30） |
-| 服务地址 | `http://127.0.0.1:8092/v1`（OpenAI Chat Completions 兼容 + Codex Responses API） |
-| 鉴权 | `Authorization: Bearer sk-trae-REDACTED` |
-| 控制台 | `http://127.0.0.1:8092/web/login`（账号/积分/签到/白名单勾选/消费记录含首字耗时） |
-| 启停 | `start-trae2api.cmd`（8092 + 8765 助手）/ `stop-trae2api.cmd`，无窗口自关 |
-| 登录 | 控制台授权按钮（或 `start-trae2api-login.cmd` 先行）；token 自动续期 |
-| 白名单 | 控制台勾选管理（data/model-allowlist.json）；**不勾 = 放行全部**；`/v1/models?all=1` 查完整目录（当前 25 个） |
-| 工具调用 | ✅ SOLO 原生通道：请求体原生 `tools`/`tool_choice`，SSE `event:output.tool_calls` 结构化返回，标准 OpenAI 流式 `tool_calls` delta。**25 个模型全部实测通过**，含 3 工具并行调用（参数 JSON 合法、index 分组正确） |
-| 上游模式 | `UPSTREAM_MODE=solo`（唯一路由）：`llm_utils_chat` + `function=solo_work_lite`，`X-Ide-Version: 0.1.52` 解锁现役模型 |
-| 模型 | 25 个（glm-5.x、DeepSeek-V4 系列、Doubao-Seed-2.x、kimi-k3、qwen3.8-max、minimax-m3、step-5-preview、mimo-v2.6…），控制台勾选管理 |
-| 积分 | 全部为通用积分（Work 专属已升级合并，TraeCode/TraeWork 通吃），SOLO 通道消耗通用积分；实测费率 ≈ 0.09 分/千token（豆包） |
-| 并发 | 每账号信号量上限 5（`TRAE_SOLO_MAX_PARALLEL` 可调）+ 冷却状态机（429/3004→60s、1005→12h、业务错误→10m，成功即解冻）。**网关 5xx/504 属瞬态，冷却前先换节点重试一次，仍失败也不冷却账号**；**401/1001 先续期 token 再重试一次**；冷却期间每 20s 放行一次探针，探针成功立即解冻 |
-
-### 模型可用性实测（2026-10-10，25 个全测）
-
-**工具调用：25/25 全部通过**——这些模型在工具能力上无差异。
-
-**长文收尾：23 个正常，1 个反复截断。**
-
-| 模型 | 长文收尾 | 耗时 | 费率 | 备注 |
-|---|---|---|---|---|
-| `deepseek-v4.1-flash` | ❌ **4/4 截断** | 45s | 0.15 | **不要用**：长文结尾停在词中间（复测 3/3 一致） |
-| `mimo-v2.6-flash` | ✅ | 70s | 0.06 | 最便宜，思考链短（41-98 字） |
-| `step-5-preview` | ✅ | 32-84s | 0.48 | 综合稳定 |
-| `glm-5.3-flash` | ✅ | 138s | 0.06 | ⚠️ 思考链极长（单轮 2000+ 字），交互观感差 |
-| `glm-5.3-flashx` | ✅ | 29s | 0.31 | |
-| `kimi-k3` / `kimi-k2.7-code` / `kimi-k2.6` | ✅ | 27-87s | 0.75-1.83 | |
-| `DeepSeek-V4-Flash` / `-Official` | ✅ | 31-38s | 0.2 | 与 `deepseek-v4.1-flash` 是两个模型，这两个正常 |
-| `DeepSeek-V4-Pro` / `-Official` | ✅ | 57-120s | 0.72 | |
-| `qwen3.8-max` / `qwen-3.7-plus` | ✅ | 32-129s | 0.25-1.5 | |
-| `minimax-m3` | ✅ | 27s | 0.26 | |
-| `Doubao-Seed-2.x` 系列 | ✅ | 145-388s | 0.08-0.39 | 慢，但完整 |
-| `glm-5` / `glm-5.2` / `glm-5.3` / `glm-5-turbo` | ✅ | 67-284s | 0.7-0.78 | |
-
-**结论：唯一确认有缺陷的是 `deepseek-v4.1-flash`，长文必截断。选模型时避开它即可。**
-
-### 已知问题
-
-- **`deepseek-v4.1-flash` 长文截断**：4/4 复现，结尾停在词中间（无句号），`finish_reason=stop`。上游计费 token 与实际发出字数一致（1.67-1.72 chars/token，中文健康值），**不是中转丢内容，是模型生成侧提前停笔**。换 `function` 值不解决。控制台「请求日志」的「结尾未完」徽章可识别此类情况。
-- **`glm-5.3-flash` 思考链过长**：单轮思考可达 2000+ 字，期间正文零输出。zcode 不显示 `reasoning_content`（bundle 内 0 次出现），所以体感像"卡住不吐字"，实际是思考中。
-- **工具调用轮次正文为空是正常行为**：模型决定调工具时 `content=0` + `finish_reason=tool_calls`，正文要等工具结果回传后的下一轮才产生。
-- **路由器 DNS 污染（本机环境）**：`192.168.1.1` 把 `trae-api-cn.mchost.guru` 解析成 `127.0.0.1`，导致模型列表刷不出、请求超时。已在 `hosts` 固定为 `113.59.40.147`（备份 `hosts.bak-zcode-20261010`）。同后缀的 `api5-normal.mchost.guru` 不受影响。
-- auto 模型 id 不可用（用显式模型）；Work 通道（`create_agent_task`）加密字段锁在本地进程不可反代。
-
-**仅供学习使用。请勿用于商业用途。**
+把 Trae CN / SOLO 的账号会话转成 OpenAI 兼容 API，给任意智能体或客户端使用。单账号、本机部署为主。
 
 ## 特点
 
@@ -56,7 +10,7 @@
 - 流式与非流式输出，SSE 心跳防止网关空闲断开
 - 完整工具调用：`tools` / `tool_choice`（auto / none / required / 指定函数）/ `parallel_tool_calls`，流式输出标准 `delta.tool_calls`
 - Codex Responses API：文本流、`function_call`、`custom_tool_call`、namespace 工具、`*_call_output` 续轮
-- 单一上游通道：SOLO `llm_utils_chat`（原生工具调用）。历史通道 raw / remote / web / ide / cli 已移除
+- SOLO 原生工具调用：请求体原生 `tools`/`tool_choice`，SSE `event:output.tool_calls` 结构化返回
 - 多账号：网页 OAuth 登录、手动添加凭证、顺序轮询 / 积分优先轮询、每账号并发槽位与排队
 - 每日签到：一键签到、定时自动签到（北京时间）、9074 风控自动换设备 ID 并退避重试
 - 积分与消费记录：按请求记录 tokens、单次积分、状态、首字耗时、收到字数
@@ -131,7 +85,7 @@ start-trae2api.cmd
   "tool_choice": "auto",
   "parallel_tool_calls": true,
   "client_context": {
-    "workspace_path": "A:\workspace",
+    "workspace_path": "C:\\workspace\\demo",
     "system_type": "Windows 11"
   }
 }
@@ -153,7 +107,7 @@ start-trae2api.cmd
 
 思考内容默认不对外输出到正文，通过 `reasoning_content` 字段分离返回。请求带 `thinking: {"type": "enabled"}`（或 `include_reasoning: true`）时返回 `reasoning_content`，正文 `content` 中不会出现思考文本。`TRAE_VERBOSE_REASONING=1` 可恢复完整思考链。
 
-**注意**：部分客户端（如 zcode）不识别 `reasoning_content` 字段，思考内容对用户不可见但照常计费。模型在调工具前通常先思考一大段，此时正文为空——看起来像"卡住不吐字"，实际是思考中。
+**注意**：部分客户端不识别 `reasoning_content` 字段，思考内容对用户不可见但照常计费。模型在调工具前通常先思考一大段，此时正文为空——看起来像"卡住不吐字"，实际是思考中。
 
 ## 消费记录与截断取证
 
@@ -208,6 +162,6 @@ node --check .tmp/admin.js   # 抽出 <script> 块后检查
 
 MIT License
 
-Copyright (c) 2026 autumnsentiment
+本项目基于 autumnsentiment/Trae2api-cn（MIT License，Copyright (c) 2026 autumnsentiment），改版部分同样以 MIT 发布。
 
 本项目仅用于学习和研究目的。使用本项目产生的任何后果由使用者自行承担。
