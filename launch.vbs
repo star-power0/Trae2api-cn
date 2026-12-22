@@ -7,7 +7,7 @@
 ' ASCII only - wscript reads no-BOM files as ANSI.
 Set ws = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
-base = "A:\workspace\trae2api-cn"
+base = "A:\ClaudeWorkspace\trae2api-cn"
 pyw = ""
 Set f = fso.OpenTextFile(base & "\.venv\pyvenv.cfg", 1, False, -2)
 Do While Not f.AtEndOfStream

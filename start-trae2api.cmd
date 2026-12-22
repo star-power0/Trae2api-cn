@@ -9,7 +9,7 @@ echo ============================================================
 echo   TRAE2API - Start
 echo ============================================================
 echo.
-"A:\workspace\trae2api-cn\.venv\Scripts\python.exe" "A:\workspace\trae2api-cn\tools\oneclick.py"
+"A:\ClaudeWorkspace\trae2api-cn\.venv\Scripts\python.exe" "A:\ClaudeWorkspace\trae2api-cn\tools\oneclick.py"
 echo.
 echo   API:      http://127.0.0.1:8092/v1
 echo   Console:  http://127.0.0.1:8092/web/login

@@ -1,5 +1,12 @@
 # CHANGELOG — trae2api-cn
 
+## v36 (2026-12-23)：启动脚本旧路径修复
+
+- 项目目录已从 `A:\workspace\trae2api-cn` 迁移到 `A:\ClaudeWorkspace\trae2api-cn`，但 `launch.vbs`、`start-trae2api.cmd`、`start-trae2api-login.cmd`、`stop-trae2api.cmd` 仍硬编码旧路径。
+- 桌面快捷方式启动 `launch.vbs` 时读取 `.venv\pyvenv.cfg` 报 `800A004C 路径未找到`。
+- 四处脚本路径统一更新为 `A:\ClaudeWorkspace\trae2api-cn`。
+- 验收：`wscript launch.vbs` 退出码 0，无弹窗；Chrome 控制台窗口正常打开；`8092/healthz`、`8765/healthz` 均 200。
+
 ## v35 (2026-11-19)：续期不回写 .env → 每次重启注入过期快照
 
 ### 现象
