@@ -1,5 +1,15 @@
 # CHANGELOG — trae2api-cn
 
+## v37.1 (2026-12-31)：agent-v3 并行工具调用分配独立 `index`
+
+### 修复
+- `src/trae_agent_v3.py`：`_translate` 与 `stream_events` 新增按 `call_id` 递增分配的 `tool_indices` 映射，避免同一流中的并行工具调用全部使用 `index: 0` 被下游 SSE 聚合器拼接死循环。
+- `tests/test_agent_v3.py`：新增 `test_parallel_tool_calls_get_distinct_indices`，校验并行工具调用输出独立 `index`（`[0, 1]`）且参数不互相覆盖。
+
+### 验证
+- `python -m unittest tests/test_agent_v3.py -v`：10/10 通过（`0.243s`）。
+- 线上 `8092` / `15721` 实测并行工具调用返回 `[0, 1]`，不再拼接死循环。
+
 ## v37 (2026-12-30)：SOLO 通道被 4011 access_rejected [U002] 拒绝 → 自动切换 agent-v3
 
 ### 现象

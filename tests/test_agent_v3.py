@@ -101,6 +101,41 @@ class TranslateTests(unittest.TestCase):
         self.assertEqual(out[0], ("token_usage", {"usage": {"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20}}))
         self.assertEqual(out[1], ("done", {"finish_reason": "end_turn"}))
 
+    def test_parallel_tool_calls_get_distinct_indices(self):
+        from src.sse import ToolCallAccumulator
+
+        usage = {}
+        tool_indices = {}
+        acc = ToolCallAccumulator()
+        frames = [
+            {
+                "toolcall_id": "call_a",
+                "tool_name": "run_mcp",
+                "arguments": json.dumps({"args": {"city": "Beijing"}, "tool_name": "get_weather"}),
+            },
+            {
+                "toolcall_id": "call_b",
+                "tool_name": "run_mcp",
+                "arguments": json.dumps({"args": {"city": "Shanghai"}, "tool_name": "get_weather"}),
+            },
+            {
+                "toolcall_id": "call_a",
+                "tool_name": "run_mcp",
+                "arguments": json.dumps({"args": {"city": "Beijing"}, "tool_name": "get_weather"}),
+            },
+        ]
+        emitted = []
+        for frame in frames:
+            out = av3._translate("tool_call", frame, usage, tool_indices)
+            raw_calls = out[0][1]["tool_calls"]
+            emitted.extend(acc.add(raw_calls))
+        calls = acc.calls()
+        self.assertEqual([c["index"] for c in calls], [0, 1])
+        self.assertEqual([c["id"] for c in calls], ["call_a", "call_b"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Beijing"})
+        self.assertEqual(json.loads(calls[1]["function"]["arguments"]), {"city": "Shanghai"})
+        self.assertEqual([d["index"] for d in emitted], [0, 1])
+
     def test_error_event_is_passed_through(self):
         out = av3._translate("error", {"code": 4011, "message": "access_rejected [U002]"}, {})
         self.assertEqual(out, [("error", {"code": 4011, "message": "access_rejected [U002]"})])

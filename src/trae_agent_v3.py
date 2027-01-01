@@ -425,7 +425,10 @@ def _loads(payload: str) -> Any:
 
 
 def _translate(
-    event: str, data: Any, usage_total: dict[str, Any]
+    event: str,
+    data: Any,
+    usage_total: dict[str, Any],
+    tool_indices: Optional[dict[str, int]] = None,
 ) -> list[tuple[str, dict]]:
     """Map one agent-v3 SSE frame onto the SOLO consumer's event vocabulary."""
     if not isinstance(data, Mapping):
@@ -476,11 +479,19 @@ def _translate(
         else:
             parsed = raw_args if isinstance(raw_args, Mapping) else {}
         real_name, real_args = _unwrap_tool_call(name, parsed or {})
+        call_id = tcid or ("call_" + uuid.uuid4().hex[:24])
+        # Assign one index per tool call in the stream so downstream SSE
+        # aggregators do not concatenate parallel calls into index 0.
+        call_index = (
+            tool_indices.setdefault(call_id, len(tool_indices))
+            if tool_indices is not None
+            else 0
+        )
         return [("output", {
             "tool_calls": [
                 {
-                    "index": 0,
-                    "id": tcid or ("call_" + uuid.uuid4().hex[:24]),
+                    "index": call_index,
+                    "id": call_id,
                     "type": "function",
                     "function": {
                         "name": real_name,
@@ -536,6 +547,7 @@ async def stream_events(
         requested_at=requested_at,
     )
     usage_total: dict[str, Any] = {}
+    tool_indices: dict[str, int] = {}
     try:
         async with client.stream(
             "POST",
@@ -561,7 +573,7 @@ async def stream_events(
                 elif line == "":
                     if event or data_lines:
                         for item in _translate(
-                            event, _loads("".join(data_lines)), usage_total
+                            event, _loads("".join(data_lines)), usage_total, tool_indices
                         ):
                             if item[0] == "done":
                                 done = True
@@ -569,7 +581,9 @@ async def stream_events(
                     event = ""
                     data_lines = []
             if not done and (event or data_lines):
-                for item in _translate(event, _loads("".join(data_lines)), usage_total):
+                for item in _translate(
+                    event, _loads("".join(data_lines)), usage_total, tool_indices
+                ):
                     yield item
     except httpx.HTTPError as exc:
         raise AgentV3UpstreamError(
